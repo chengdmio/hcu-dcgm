@@ -1268,16 +1268,19 @@ func DeviceInfos() (deviceInfos []DeviceInfo, err error) {
 		//型号名称
 		//devTypeName := type2name[devType]
 		//devTypeName := NormalizeCardSeriesName(type2name[devType])
-		info, _ := GetDeviceInfo(i)
+		info, err := GetDeviceInfo(i)
+		if err != nil {
+			return nil, fmt.Errorf("DeviceInfos: device %d: %w", i, err)
+		}
 		devTypeName := NormalizeDevTypeName(info.Name)
 		//获取设备子系统名称
 		subsystemTypeId, _ := DevSubsystemId(i)
 		//subsystemTypeName := type2name[subsystemTypeId]
 		//subsystemTypeName := NormalizeCardSeriesName(type2name[subsystemTypeId])
 		subsystemTypeName := NormalizeDevTypeName(info.Name)
-		//获取设备内存总量
-		memoryTotal, _ := rsmiDevMemoryTotalGet(i, RSMI_MEM_TYPE_FIRST)
-		mt, _ := strconv.ParseFloat(fmt.Sprintf("%f", float64(memoryTotal)/1.0), 64)
+		//获取设备内存总量：从 GetDeviceInfo(dmiGetDeviceInfo) 的 GlobalMemSize 获取，
+		//实测与 rsmiDevMemoryTotalGet(i, RSMI_MEM_TYPE_FIRST) 返回值一致，且减少一次 RSMI 调用
+		mt := float64(info.GlobalMemSize)
 		glog.V(5).Infof("HCU[%v] 内存总量: %.0f", i, mt)
 		//获取设备功率上限
 		powerTotal, _ := rsmiDevPowerCapGet(i, 0)
