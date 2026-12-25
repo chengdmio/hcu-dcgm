@@ -4,189 +4,145 @@
  */
 package main
 
-import (
-	"flag"
+/*
+#cgo CFLAGS: -I${SRCDIR}/../../pkg/dcgm/include
+#cgo LDFLAGS: -ldl
+#include "rocm_smi.h"
+#include "driver_caps.h"
 
-	"github.com/golang/glog"
+// 所有接口从同一份 RSMI 库解析，避免把新版本的符号变成启动依赖。
+typedef __typeof__(&rsmi_dev_serial_number_get) serial_fn;
+
+typedef struct {
+	__typeof__(&rsmi_init) init;
+	__typeof__(&rsmi_shut_down) shutdown;
+	__typeof__(&rsmi_num_monitor_devices) count;
+	serial_fn serial;
+	serial_fn serial_v1;
+	__typeof__(&rsmi_dev_unique_id_get) unique_id;
+} rsmi_api;
+
+static int load_rsmi(rsmi_api *api) {
+	api->init = dcgm_lookup_symbol("rsmi_init");
+	api->shutdown = dcgm_lookup_symbol("rsmi_shut_down");
+	api->count = dcgm_lookup_symbol("rsmi_num_monitor_devices");
+	api->serial = dcgm_lookup_symbol("rsmi_dev_serial_number_get");
+	api->serial_v1 = dcgm_lookup_symbol("rsmi_dev_serial_number_get_v1");
+	api->unique_id = dcgm_lookup_symbol("rsmi_dev_unique_id_get");
+	return api->init && api->shutdown && api->count && api->serial;
+}
+
+static rsmi_status_t init_rsmi(rsmi_api *api) { return api->init(0); }
+static rsmi_status_t shutdown_rsmi(rsmi_api *api) { return api->shutdown(); }
+static rsmi_status_t count_devices(rsmi_api *api, uint32_t *count) { return api->count(count); }
+
+static rsmi_status_t read_serial(serial_fn fn, uint32_t index, char *buf, uint32_t len) {
+	return fn(index, buf, len);
+}
+
+static rsmi_status_t read_unique_id(rsmi_api *api, uint32_t index, uint64_t *id) {
+	return api->unique_id(index, id);
+}
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/HYGON-AI/hcu-dcgm/v3/pkg/dcgm"
 )
 
-// 添加注释以描述 server 信息
-//	@title			Swagger Example API
-//	@version		1.0
-//	@description	This is a sample server celler server.
-//	@termsOfService	http://swagger.io/terms/
+func readSerial(fn C.serial_fn, index C.uint32_t, name string) string {
+	// 旧驱动没有 _v1 时留空，不用普通 SN 代替原始芯片 SN。
+	if fn == nil {
+		return ""
+	}
+	var buf [256]C.char
+	status := C.read_serial(fn, index, &buf[0], C.uint32_t(len(buf)))
+	if status != C.RSMI_STATUS_SUCCESS {
+		fmt.Fprintf(os.Stderr, "device[%d] %s: status=%d\n", index, name, status)
+		return ""
+	}
+	buf[len(buf)-1] = 0
+	return C.GoString(&buf[0])
+}
 
-//	@contact.name	API Support
-//	@contact.url	http://www.swagger.io/support
-//	@contact.email	support@swagger.io
+func printSerials(name string, fn C.serial_fn, count C.uint32_t) {
+	fmt.Println(name)
+	for i := C.uint32_t(0); i < count; i++ {
+		fmt.Printf("device[%d]: %s\n", i, readSerial(fn, i, name))
+	}
+}
 
-//	@license.name	Apache 2.0
-//	@license.url	http://www.apache.org/licenses/LICENSE-2.0.html
+func printUniqueIDs(api *C.rsmi_api, count C.uint32_t) {
+	fmt.Println("rsmi_dev_unique_id_get")
+	for i := C.uint32_t(0); i < count; i++ {
+		var id C.uint64_t
+		value := ""
+		if api.unique_id != nil && C.read_unique_id(api, i, &id) == C.RSMI_STATUS_SUCCESS {
+			// 与 DCGM GetDeviceUniqueId 格式一致，保留驱动成功返回的零值。
+			value = fmt.Sprintf("0x%016x", uint64(id))
+		}
+		fmt.Printf("device[%d]: %s\n", i, value)
+	}
+}
 
-//	@host		localhost:8080
-//	@BasePath	/router/v1
+func printDCGMUniqueIDs(api *C.rsmi_api, count C.uint32_t) {
+	fmt.Println("dcgm.GetDeviceUniqueId")
+	for i := C.uint32_t(0); i < count; i++ {
+		value := ""
+		// DCGM 直接调用 RSMI 符号。先检查库是否支持，再独立查询并原样打印。
+		if api.unique_id != nil {
+			value, _ = dcgm.GetDeviceUniqueId(int(i))
+		}
+		fmt.Printf("device[%d]: %s\n", i, value)
+	}
+}
 
-// @securityDefinitions.basic	BasicAuth
+func printBoardSerials() {
+	const pattern = "/sys/class/drm/card*/device/board_serial_number"
+	fmt.Println("board_serial_number")
+	// 按 cat 的顺序原样输出，跳过不存在或不可读的节点。
+	paths, _ := filepath.Glob(pattern)
+	for _, path := range paths {
+		if data, err := os.ReadFile(path); err == nil {
+			os.Stdout.Write(data)
+		}
+	}
+}
+
+func run() error {
+	var api C.rsmi_api
+	if C.load_rsmi(&api) == 0 {
+		return fmt.Errorf("无法加载 librocm_smi64.so 或缺少必需的 RSMI 接口")
+	}
+	if status := C.init_rsmi(&api); status != C.RSMI_STATUS_SUCCESS {
+		return fmt.Errorf("rsmi_init: status=%d", status)
+	}
+	defer C.shutdown_rsmi(&api)
+
+	var count C.uint32_t
+	if status := C.count_devices(&api, &count); status != C.RSMI_STATUS_SUCCESS {
+		return fmt.Errorf("rsmi_num_monitor_devices: status=%d", status)
+	}
+	fmt.Printf("NumMonitorDevices: %d\n", count)
+	printSerials("rsmi_dev_serial_number_get", api.serial, count)
+	fmt.Println("--------------------------------")
+	printSerials("rsmi_dev_serial_number_get_v1", api.serial_v1, count)
+	fmt.Println("--------------------------------")
+	printUniqueIDs(&api, count)
+	fmt.Println("--------------------------------")
+	printDCGMUniqueIDs(&api, count)
+	fmt.Println("--------------------------------")
+	printBoardSerials()
+	return nil
+}
+
 func main() {
-	flag.Parse()
-	defer glog.Flush()
-	glog.Info("go-dcgm start ...")
-	// 初始化 DCGM 服务
-	if err := dcgm.Init(); err != nil {
-		glog.Errorf("dcgm.Init failed: %v", err)
-		return
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	defer dcgm.ShutDown()
-
-	// 先获取 HCU 物理设备数量，再逐卡测试三个设备信息接口。
-	numDevices, err := dcgm.NumMonitorDevices()
-	if err != nil {
-		glog.Errorf("NumMonitorDevices failed: %v", err)
-		return
-	}
-	glog.Infof("NumMonitorDevices: %d", numDevices)
-
-	for dvInd := 0; dvInd < numDevices; dvInd++ {
-		glog.Infof("===== device[%d] =====", dvInd)
-
-		uniqueID, err := dcgm.GetDeviceUniqueId(dvInd)
-		if err != nil {
-			glog.Errorf("device[%d] GetDeviceUniqueId failed: %v", dvInd, err)
-		} else {
-			glog.Infof("device[%d] GetDeviceUniqueId: %s", dvInd, uniqueID)
-		}
-
-		busID, err := dcgm.PicBusInfo(dvInd)
-		if err != nil {
-			glog.Errorf("device[%d] PicBusInfo failed: %v", dvInd, err)
-		} else {
-			glog.Infof("device[%d] PicBusInfo: %s", dvInd, busID)
-		}
-
-		deviceID, err := dcgm.GetDeviceId(dvInd)
-		if err != nil {
-			glog.Errorf("device[%d] GetDeviceId failed: %v", dvInd, err)
-		} else {
-			glog.Infof("device[%d] GetDeviceId (SN): %s", dvInd, deviceID)
-		}
-	}
-
-	// HCU 物理设备总数量
-	// dcgm.NumMonitorDevices()
-	// //HCU名称
-	// dcgm.DevName(0)
-	// //获取指定HCU设备可用的PCIE宽带列表
-	// dcgm.DevPciBandwidth(0)
-	// //设置HCU的PowerPlay性能级别
-	// dcgm.DevPerfLevelSet(0, dcgm.RSMI_DEV_PERF_LEVEL_LOW)
-	// //HCU设备内存使用百分比
-	// dcgm.MemoryPercent(0)
-	// //获取HCU设备名称
-	// dcgm.DevName(1)
-	// //获取设备的sku
-	// dcgm.DevSku(1)
-	// //获取设备品牌名称
-	// dcgm.DevBrand(1)
-	// //获取设备的供应商的名称
-	// dcgm.DevVendorName(1)
-	// //获取设备显存供应商名称
-	// dcgm.DevVramVendor(1)
-	// //获取指定HCU的度量信息
-	// dcgm.DevGpuMetricsInfo(0)
-	// //获取物理设备的监控指标
-	// dcgm.CollectDeviceMetrics()
-	// //HCU设备指定类型的内存使用情况 [vram|vis_vram|gtt
-	// dcgm.MemInfo(0, "vram")
-	// //dcgm.MemInfo(0, "vis_vram")
-	// //dcgm.MemInfo(0, "gtt")
-	// //获取设备当前的性能水平
-	// dcgm.PerfLevel(0)
-	// //获取设备的平均功率
-	// dcgm.Power(1)
-	// //设备的VBIOS版本信息
-	// dcgm.VbiosVersion(1)
-	// //获取系统的驱动程序版本
-	// dcgm.Version(dcgm.RSMISwCompFirst)
-	// dcgm.Version(dcgm.RSMISwCompDriver)
-	// dcgm.Version(dcgm.RSMISwCompLast)
-	// // 调用方法打印事件列表
-	// //获取设备的HSL hive id
-	// dcgm.HSLHiveIdGet(1)
-
-	// //批量展示显示设备硬件信息
-	// dcgm.ShowAllConciseHw([]int{0, 1, 2})
-	// //批量展示显示时钟信息
-	// dcgm.ShowClocks([]int{0, 1, 2})
-	// //展示风扇转速和风扇级别
-	// dcgm.ShowCurrentFans([]int{0, 1, 2}, false)
-	// //显示设备的所有可用温度传感器的温度
-	// dcgm.ShowCurrentTemps([]int{0, 1, 2})
-	// //显示设备中指定固件类型的固件版本信息
-	// dcgm.ShowFwInfo([]int{0, 1, 2}, []string{"all"})
-
-	// //获取HCU设备的的粗粒度利用率
-	// dcgm.GetCoarseGrainUtil(0, "all")
-	// //批量获取HCU的使用率
-	// dcgm.ShowHCUUse([]int{0, 1, 2})
-	// //批量获取设备消耗的能量
-	// dcgm.ShowEnergy([]int{0, 1, 2})
-	// //HCU设备的ID（十六进制表示）
-	// //设备的最大功率值
-	// dcgm.MaxPower(0)
-	// //设备的不同类型的内存使用情况 memType:[vram|vis_vram|gtt]
-	// dcgm.MemInfo(0, "vram")
-	// //批量获取设备内存的信息
-	// dcgm.ShowMemInfo([]int{0, 1, 2}, []string{"VRAM", "VIS_VRAM"})
-	// //批量获取设备内存使用情况
-	// dcgm.ShowMemUse([]int{0, 1, 2})
-	// //批量获取备供应商信息
-	// dcgm.ShowMemVendor([]int{0, 1, 2})
-	// //批量获取设备的PCIe带宽使用情况
-	// dcgm.ShowPcieBw([]int{0, 1, 2})
-	// //批量获取设备PCIe重放计数
-	// dcgm.ShowPcieReplayCount([]int{0, 1, 2})
-
-	// //批量获取设备的平均功率
-	// dcgm.ShowPower([]int{0, 1, 2})
-
-	// //当前设备内存时钟频率和电压（K100_AI卡不支持该操作）
-	// dcgm.ShowPowerPlayTable([]int{0, 1, 2})
-	// //可用电源配置文件
-	// dcgm.ShowProfile([]int{0, 1, 2})
-
-	// //电流或电压范围（K100_AI卡不支持该操作）
-	// devices := []int{0, 1, 2}
-	// dcgm.ShowRange(devices, "sclk")
-	// dcgm.ShowRange(devices, "mclk")
-	// dcgm.ShowRange(devices, "voltage")
-
-	// //显示设备中指定类型的退役页
-	// dcgm.ShowRetiredPages([]int{0, 1, 2}, "all")
-	// //设备序列号
-	// dcgm.ShowSerialNumber([]int{0, 1, 2})
-	// //设备的唯一设备ID
-	// dcgm.ShowUId([]int{0, 1, 2})
-	// //设备的VBIOS版本信息（格式化打印并返回设备的VBIOS版本信息）
-	// dcgm.ShowVbiosVersion([]int{0, 1, 2})
-
-	// // 示例设备列表和事件类型
-	// deviceList := []int{0, 1, 2}
-	// eventTypes := []string{"VM_FAULT", "THERMAL_THROTTLE"}
-	// dcgm.ShowEvents(deviceList, eventTypes)
-	// //指定设备的当前电压信息
-	// dcgm.ShowVoltage([]int{0, 1, 2})
-
-	// //获取指定设备的电压曲线点（K100_AI卡不支持该操作）
-	// dcgm.ShowVoltageCurve([]int{0, 1, 2})
-	// //指定设备的HSL错误状态（K100_AI卡不支持该操作）
-	// dcgm.ShowHSLErr([]int{0, 1, 2}, true)
-	// use, err := dcgm.HCUUse(0)
-	// if err != nil {
-	// 	glog.Error(err)
-	// 	return
-	// }
-	// glog.Info(use)
-
 }
