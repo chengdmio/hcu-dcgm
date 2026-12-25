@@ -33,6 +33,7 @@ rsmi_status_t rsmi_dev_serial_number_get(uint32_t device, char *serial, uint32_t
     return RSMI_STATUS_SUCCESS;
 }
 
+
 rsmi_status_t rsmi_dev_power_cap_get(uint32_t device, uint32_t sensor, uint64_t *power) {
     (void)device;
     (void)sensor;
@@ -47,7 +48,8 @@ dmiStatus dmiGetDeviceInfo(int device, dmiDeviceInfo *info) {
         return DMI_STATUS_ERROR_NOT_INITIALIZED;
     }
     memset(info, 0, sizeof(*info));
-    strcpy(info->name, "K100_AI");
+    const char *name = getenv("DCGM_DEVICEINFOS_NAME");
+    snprintf(info->name, sizeof(info->name), "%s", name ? name : "K100_AI");
     info->device_id = device;
     if (!zero || device != atoi(zero)) {
         info->compute_unit_count = 120;
@@ -57,9 +59,29 @@ dmiStatus dmiGetDeviceInfo(int device, dmiDeviceInfo *info) {
 }
 
 dmiStatus dmiGetVDeviceInfo(int device, dmiDeviceInfo *info) {
-    (void)device;
-    (void)info;
+    const char *enabled = getenv("DCGM_DEVICEINFOS_VDEVICES");
+    if (enabled && *enabled == '1' && device >= 0 && device < 2) {
+        const char *name = getenv("DCGM_DEVICEINFOS_NAME");
+        memset(info, 0, sizeof(*info));
+        snprintf(info->name, sizeof(info->name), "%s", name ? name : "K100_AI");
+        info->device_id = device;
+        info->compute_unit_count = 8;
+        info->global_mem_size = 1073741824ULL;
+        info->usage_mem_size = 268435456ULL;
+        info->container_id = 1234;
+        return DMI_STATUS_SUCCESS;
+    }
     return DMI_STATUS_VDEV_NOT_EXIST;
+}
+
+dmiStatus dmiGetVDevBusyPercent(int device, int *percent) {
+    (void)device;
+    *percent = 25;
+    return DMI_STATUS_SUCCESS;
+}
+
+dmiStatus dmiGetDevBusyPercent(int device, int *percent) {
+    return dmiGetVDevBusyPercent(device, percent);
 }
 
 dmiStatus dmiGetStatusString(dmiStatus status, const char **message) {
