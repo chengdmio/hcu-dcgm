@@ -35,10 +35,19 @@ func TestExporterFamilyCoverageAndSharedQueries(t *testing.T) {
 			counts[task.API]++
 		}
 	}
-	for api, want := range map[string]int{"EccBlocksInfo": 5, "HyLinkStatusByHcuId": 3, "DFBandwidth(ALL)": 3, "DeviceRemainingInfo": 2, "PcieBw": 1, "HCUCUSampledUsage": 1, "HCUWaveSampledUsage": 1, "UMCBandwidth(32,10)": 1} {
+	for api, want := range map[string]int{"EccBlocksInfo": 5, "HyLinkStatusByHcuId": 3, "DFBandwidth(ALL)": 3, "DeviceRemainingInfo": 2, "PcieBw": 1, "HCUSampledUsage": 1, "HCUCUSampledUsage": 1, "HCUWaveSampledUsage": 1, "UMCBandwidth(32,10)": 1} {
 		if counts[api] != want {
 			t.Fatalf("%s calls=%d want=%d", api, counts[api], want)
 		}
+	}
+	slow := 0
+	for _, task := range tasks {
+		if slowQuery(task) {
+			slow++
+		}
+	}
+	if slow != 8 {
+		t.Fatalf("two cards should schedule eight slow queries, got %d", slow)
 	}
 	withoutVirtual := workload([]dcgm.DeviceInfo{{DvInd: 0}, {DvInd: 1}}, nil, 1000)
 	if missing := missingFamilies(withoutVirtual); len(missing) != 5 {

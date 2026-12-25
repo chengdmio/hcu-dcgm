@@ -25,15 +25,19 @@ type result struct {
 }
 
 type measurement struct {
-	Mode        string   `json:"mode"`
-	TotalMS     float64  `json:"total_ms"`
-	DiscoveryMS float64  `json:"discovery_ms"`
-	QueriesMS   float64  `json:"queries_ms"`
-	Devices     int      `json:"physical_devices"`
-	Virtuals    int      `json:"virtual_devices"`
-	Results     []result `json:"results"`
-	NotRun      []string `json:"not_run_families"`
-	Error       string   `json:"error,omitempty"`
+	Mode         string   `json:"mode"`
+	TotalMS      float64  `json:"total_ms"`
+	DiscoveryMS  float64  `json:"discovery_ms"`
+	QueriesMS    float64  `json:"queries_ms"`
+	SlowTasks    int      `json:"slow_tasks"`
+	OtherTasks   int      `json:"other_tasks"`
+	SlowGroupMS  float64  `json:"slow_group_ms,omitempty"`
+	OtherGroupMS float64  `json:"other_group_ms,omitempty"`
+	Devices      int      `json:"physical_devices"`
+	Virtuals     int      `json:"virtual_devices"`
+	Results      []result `json:"results"`
+	NotRun       []string `json:"not_run_families"`
+	Error        string   `json:"error,omitempty"`
 }
 
 type report struct {
@@ -102,9 +106,32 @@ func measure(mode string, workers, sampleMS int) measurement {
 		m.Error = "no physical devices"
 	} else {
 		tasks := workload(devices, virtuals, sampleMS)
-		var elapsed time.Duration
-		m.Results, elapsed = collect(tasks, workers)
-		m.QueriesMS = milliseconds(elapsed)
+		for _, t := range tasks {
+			if slowQuery(t) {
+				m.SlowTasks++
+			} else {
+				m.OtherTasks++
+			}
+		}
+		queryStart := time.Now()
+		if mode == "slow-parallel" {
+			var slow, other time.Duration
+			m.Results, slow, other = collectSlowParallel(tasks, workers)
+			m.SlowGroupMS, m.OtherGroupMS = milliseconds(slow), milliseconds(other)
+		} else {
+			m.Results, _ = collect(tasks, workers)
+			if mode == "serial" {
+				// Serial tasks are interleaved; sum their durations by group.
+				for _, r := range m.Results {
+					if slowQuery(r.task) {
+						m.SlowGroupMS += r.MS
+					} else {
+						m.OtherGroupMS += r.MS
+					}
+				}
+			}
+		}
+		m.QueriesMS = milliseconds(time.Since(queryStart))
 		m.NotRun = missingFamilies(tasks)
 	}
 	m.TotalMS = milliseconds(time.Since(start))
@@ -136,6 +163,7 @@ func printMeasurement(m measurement) bool {
 	}
 	fmt.Printf("mode=%s total_ms=%.3f discovery_ms=%.3f queries_ms=%.3f devices=%d virtuals=%d tasks=%d errors=%d not_run_families=%d\n",
 		m.Mode, m.TotalMS, m.DiscoveryMS, m.QueriesMS, m.Devices, m.Virtuals, len(m.Results), failures, len(m.NotRun))
+	fmt.Printf("  slow_tasks=%d other_tasks=%d slow_group_ms=%.3f other_group_ms=%.3f\n", m.SlowTasks, m.OtherTasks, m.SlowGroupMS, m.OtherGroupMS)
 	if m.Error != "" {
 		fmt.Println("ERROR:", m.Error)
 	}
@@ -166,16 +194,27 @@ func comparable(a, b measurement) bool {
 }
 
 func run() (code int) {
-	mode := flag.String("mode", "both", "serial、parallel、both")
-	workers := flag.Int("workers", 16, "并行模式最大并发数，含跨卡与同卡查询")
+	mode := flag.String("mode", "both", "serial、parallel、both、slow-parallel、compare-slow")
+	workers := flag.Int("workers", 16, "最大并发数；slow-parallel/compare-slow 默认4，原全量并行默认16")
 	sampleMS := flag.Int("sample-ms", 1000, "与 Exporter sample-duration-ms 相同")
 	output := flag.String("output", "", "可选 JSON 输出文件；请使用共享盘路径")
 	exporterRoot := flag.String("exporter-root", "/public/chengdm/hcu-exporter/hcu-exporter", "核对已审阅 Exporter 源码快照的目录")
 	list := flag.Bool("list", false, "只输出 91 族的查询覆盖清单，不初始化设备")
 	flag.Parse()
 	defer glog.Flush()
-	if (*mode != "both" && *mode != "serial" && *mode != "parallel") || *workers < 2 || *sampleMS < 1 || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "参数错误：mode=serial|parallel|both，workers>=2，sample-ms>=1")
+	if *mode == "slow-parallel" || *mode == "compare-slow" {
+		explicitWorkers := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "workers" {
+				explicitWorkers = true
+			}
+		})
+		if !explicitWorkers {
+			*workers = 4
+		}
+	}
+	if (*mode != "both" && *mode != "serial" && *mode != "parallel" && *mode != "slow-parallel" && *mode != "compare-slow") || *workers < 2 || *sampleMS < 1 || flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "参数错误：mode=serial|parallel|both|slow-parallel|compare-slow，workers>=2，sample-ms>=1")
 		return 2
 	}
 	if err := checkSource(*exporterRoot); err != nil {
@@ -203,12 +242,16 @@ func run() (code int) {
 			"Uses current local DCGM module, not Exporter's normally resolved cached v3.0.0.",
 			"API workload only. Init/shutdown, reconcile, Kubernetes, Prometheus and sleep are excluded.",
 			"Some DCGM wrappers hide native errors or return partial results. Nil error is not proof of complete data.",
-			"No vDCU is created; absent virtual devices mean five families are not run.",
+			"No vHCU is created; absent virtual devices mean five families are not run.",
+			"slow-parallel: ordinary tasks run serially first, then only PcieBw/HCU/CU/Wave sampled queries enter the worker pool. Results retain original order.",
+			"slow_group_ms/other_group_ms: summed task durations in serial, phase wall times in slow-parallel; omitted for all-task parallel.",
 		}}
 	fmt.Printf("host=%s go=%s GOMAXPROCS=%d mode=%s workers=%d sample_ms=%d registered_families=%d\n", host, runtime.Version(), runtime.GOMAXPROCS(0), *mode, *workers, *sampleMS, len(snapshot.Metrics))
 	modes := []string{*mode}
 	if *mode == "both" {
 		modes = []string{"serial", "parallel"}
+	} else if *mode == "compare-slow" {
+		modes = []string{"serial", "slow-parallel"}
 	}
 	for _, name := range modes {
 		fmt.Println("starting_mode=" + name)
